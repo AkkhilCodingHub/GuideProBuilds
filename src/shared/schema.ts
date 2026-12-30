@@ -106,6 +106,12 @@ const orderSchema = new Schema({
   createdAt: { type: Date, default: Date.now, index: -1 }
 });
 
+const benchmarkCacheSchema = new Schema({
+  cacheKey: { type: String, required: true, unique: true, index: true },
+  payload: { type: Schema.Types.Mixed, required: true },
+  updatedAt: { type: Date, default: Date.now, expires: 60 * 60 * 24 * 14 }
+});
+
 bookmarkedGuideSchema.index({ user: 1, guide: 1 }, { unique: true });
 priceHistorySchema.index({ part: 1, recordedAt: -1 });
 cartSchema.index({ user: 1 }, { sparse: true });
@@ -119,6 +125,7 @@ export const BookmarkedGuide = (models.BookmarkedGuide || model<IBookmarkedGuide
 export const PriceHistory = (models.PriceHistory || model<IPriceHistory>('PriceHistory', priceHistorySchema)) as PriceHistoryModel;
 export const Cart = (models.Cart || model<ICart>('Cart', cartSchema)) as CartModel;
 export const Order = (models.Order || model<IOrder>('Order', orderSchema)) as OrderModel;
+export const BenchmarkCache = (models.BenchmarkCache || model<IBenchmarkCache>('BenchmarkCache', benchmarkCacheSchema)) as BenchmarkCacheModel;
 
 export const insertUserSchema = z.object({
   username: z.string().min(3).max(50).trim(),
@@ -322,6 +329,12 @@ export interface IOrderBase {
   createdAt: Date;
 }
 
+export interface IBenchmarkCacheBase {
+  cacheKey: string;
+  payload: Record<string, any>;
+  updatedAt: Date;
+}
+
 export interface IUser extends IUserBase, Document {}
 export interface IPart extends IPartBase, Document {}
 export interface ISavedBuild extends ISavedBuildBase, Document {}
@@ -330,6 +343,7 @@ export interface IBookmarkedGuide extends IBookmarkedGuideBase, Document {}
 export interface IPriceHistory extends IPriceHistoryBase, Document {}
 export interface ICart extends ICartBase, Document {}
 export interface IOrder extends IOrderBase, Document {}
+export interface IBenchmarkCache extends IBenchmarkCacheBase, Document {}
 
 export type UserModel = Model<IUser>;
 export type PartModel = Model<IPart>;
@@ -339,6 +353,7 @@ export type BookmarkedGuideModel = Model<IBookmarkedGuide>;
 export type PriceHistoryModel = Model<IPriceHistory>;
 export type CartModel = Model<ICart>;
 export type OrderModel = Model<IOrder>;
+export type BenchmarkCacheModel = Model<IBenchmarkCache>;
 
 export type InsertUser = z.infer<typeof insertUserSchema>;
 export type InsertPart = z.infer<typeof insertPartSchema>;

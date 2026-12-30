@@ -1,468 +1,479 @@
 "use client";
 
-import { useState } from "react";
-import { useRouter } from "next/navigation";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import dynamic from "next/dynamic";
+import Link from "next/link";
+import { useRouter, useSearchParams } from "next/navigation";
+import { useMutation } from "@tanstack/react-query";
+import {
+  AlertTriangle,
+  Check,
+  CheckCircle2,
+  ListChecks,
+  Loader2,
+  Search,
+  Share2,
+  ShoppingCart,
+  Sparkles,
+} from "lucide-react";
 import { Navbar } from "@/components/layout/Navbar";
 import { Footer } from "@/components/layout/Footer";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
-import { Label } from "@/components/ui/label";
-import { RadioGroup, RadioGroupItem } from "@/components/ui/radio-group";
+import { Input } from "@/components/ui/input";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Slider } from "@/components/ui/slider";
-import { generateBuild, Build } from "@/lib/mockData";
-import { Check, ChevronRight, RotateCcw, ShoppingCart, Share2, Loader2 } from "lucide-react";
-import { motion, AnimatePresence } from "framer-motion";
-import { BuildMethodSelector } from "@/components/builder/BuildMethodSelector";
-import { useMutation } from "@tanstack/react-query";
 import { useToast } from "@/hooks/use-toast";
-import { apiRequest } from "@/lib/queryClient";
-import { Magnetic } from "@/components/effects/Magnetic";
-import { TiltCard } from "@/components/effects/TiltCard";
+import { PART_SLOTS, PARTS, SLOT_LABELS, type PartSlot } from "@/lib/mockData";
+import { checkBuildCompatibility } from "@/lib/compatibility";
+import {
+  detectPreferredRenderMode,
+  saveRenderModePreference,
+  type RenderMode,
+} from "@/lib/perf-tier";
+import { useBuilderStore } from "@/stores/useBuilderStore";
+import { ViewportHUD } from "@/components/builder3d/ViewportHUD";
+import { LiteBuilderView } from "@/components/builder3d/LiteBuilderView";
+import { BenchmarkPanel } from "@/components/builder/BenchmarkPanel";
 
-type BuildMethod = 'custom' | 'prebuilt';
+// Lazy-loaded strictly when Full 3D Mode is active (skipped in Lite Mode)
+const PCScene = dynamic(() => import("@/components/builder3d/PCScene"), {
+  ssr: false,
+  loading: () => (
+    <div className="flex h-full w-full items-center justify-center bg-[#06090f] text-sm text-muted-foreground gap-2">
+      <Loader2 className="h-4 w-4 animate-spin text-primary" /> Loading 3D Viewport...
+    </div>
+  ),
+});
 
-const containerVariants = {
-  hidden: { opacity: 0 },
-  show: {
-    opacity: 1,
-    transition: {
-      staggerChildren: 0.08
-    }
-  }
-};
-
-const itemVariants = {
-  hidden: { y: 15, opacity: 0 },
-  show: { y: 0, opacity: 1, transition: { type: "spring" as const, stiffness: 100, damping: 15 } }
-};
-
-export default function Builder() {
+function BuilderStudioInner() {
   const router = useRouter();
-  const [buildMethod, setBuildMethod] = useState<BuildMethod | null>(null);
-  const [step, setStep] = useState(1);
-  const [formData, setFormData] = useState({
-    useCase: "gaming",
-    budget: 150000,
-    performance: "mid",
-  });
-  const [result, setResult] = useState<Build | null>(null);
-
+  const searchParams = useSearchParams();
   const { toast } = useToast();
 
-  const generateMutation = useMutation({
-    mutationFn: async () => {
-      const usdBudget = Math.round(formData.budget / 100);
-      
-      const res = await apiRequest("POST", "/api/recommend", {
-        budget: usdBudget,
-        useCase: formData.useCase,
-        performance: formData.performance
-      });
-      return await res.json();
-    },
-    onSuccess: (data) => {
-      const mappedParts = data.parts.map((part: any) => ({
-        id: part._id ? part._id.toString() : String(part.id),
-        type: part.type,
-        name: part.name,
-        price: part.price * 100,
-        brand: part.brand,
-        specs: part.specs || {},
-        description: part.description || ""
-      }));
+  const selectedParts = useBuilderStore((s) => s.selectedParts);
+  const activeDrawerSlot = useBuilderStore((s) => s.activeDrawerSlot);
+  const setPart = useBuilderStore((s) => s.setPart);
+  const setActiveDrawerSlot = useBuilderStore((s) => s.setActiveDrawerSlot);
+  const setFocusedSlot = useBuilderStore((s) => s.setFocusedSlot);
+  const serializeToQuery = useBuilderStore((s) => s.serializeToQuery);
+  const hydrateFromSearchParams = useBuilderStore((s) => s.hydrateFromSearchParams);
+  const loadPresetBuild = useBuilderStore((s) => s.loadPresetBuild);
 
-      setResult({
-        id: "recommendation-" + Date.now(),
-        name: data.name,
-        description: data.description,
-        category: data.category,
-        totalPrice: data.totalPrice * 100,
-        parts: mappedParts,
-        reasoning: data.reasoning
-      });
-      nextStep();
-    },
-    onError: (error: any) => {
-      toast({
-        variant: "destructive",
-        title: "Recommendation Failed",
-        description: error.message || "Failed to generate your build recommendation. Please try again.",
-      });
+  const [renderMode, setRenderMode] = useState<RenderMode>("lite");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [aiDialogOpen, setAiDialogOpen] = useState(false);
+  const [aiBudget, setAiBudget] = useState(150000);
+  const [aiUseCase, setAiUseCase] = useState<"gaming" | "workstation" | "streaming">("gaming");
+
+  // Detect optimal render mode on mount
+  useEffect(() => {
+    setRenderMode(detectPreferredRenderMode());
+  }, []);
+
+  // Hydrate build from URL params on mount / navigation
+  useEffect(() => {
+    if (searchParams && searchParams.toString().length > 0) {
+      hydrateFromSearchParams(new URLSearchParams(searchParams.toString()));
     }
+  }, [searchParams, hydrateFromSearchParams]);
+
+  const toggleRenderMode = () => {
+    const next: RenderMode = renderMode === "3d" ? "lite" : "3d";
+    setRenderMode(next);
+    saveRenderModePreference(next);
+  };
+
+  const partsList = useMemo(() => PART_SLOTS.map((slot) => selectedParts[slot]), [selectedParts]);
+
+  const compat = useMemo(() => checkBuildCompatibility(partsList), [partsList]);
+
+  const totalPrice = useMemo(
+    () => partsList.reduce((sum, part) => sum + part.price, 0),
+    [partsList]
+  );
+
+  const drawerParts = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return PARTS.filter(
+      (p) =>
+        p.type === activeDrawerSlot &&
+        (!q || p.name.toLowerCase().includes(q) || p.brand.toLowerCase().includes(q))
+    );
+  }, [activeDrawerSlot, searchQuery]);
+
+  const handleShare = async () => {
+    const url = `${window.location.origin}/builder?${serializeToQuery()}`;
+    window.history.replaceState(null, "", `/builder?${serializeToQuery()}`);
+    try {
+      await navigator.clipboard.writeText(url);
+      toast({ title: "Share link copied", description: "Your exact 3D build URL is in your clipboard." });
+    } catch {
+      toast({ title: "URL updated", description: "Copy the address bar link to share this build." });
+    }
+  };
+
+  const addToCartMutation = useMutation({
+    mutationFn: async () => {
+      // Attempt to add parts to backend cart; always navigate cleanly to /checkout
+      const res = await fetch("/api/parts/browse?limit=50");
+      if (res.ok) {
+        const data = await res.json();
+        const dbParts: Array<{ _id: string; name: string }> = data.parts || [];
+        for (const p of partsList) {
+          const match = dbParts.find((dp) => dp.name.toLowerCase() === p.name.toLowerCase());
+          if (match) {
+            await fetch("/api/cart/add", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ partId: match._id, quantity: 1 }),
+            });
+          }
+        }
+      }
+    },
+    onSuccess: () => {
+      toast({
+        title: "Build queued for request",
+        description: "Redirecting to manual PC build request checkout.",
+      });
+      router.push("/checkout");
+    },
+    onError: () => {
+      router.push("/checkout");
+    },
   });
 
-  const nextStep = () => setStep((s) => s + 1);
-  const prevStep = () => setStep((s) => s - 1);
-
-  const handleGenerate = () => {
-    generateMutation.mutate();
-  };
-
-  const handleMethodSelect = (method: BuildMethod) => {
-    if (method === 'prebuilt') {
-      router.push('/builder/prebuilt');
-    } else {
-      setBuildMethod(method);
-    }
-  };
-
-  const restart = () => {
-    setStep(1);
-    setBuildMethod(null);
-    setResult(null);
-    setFormData({
-      useCase: "gaming",
-      budget: 150000,
-      performance: "mid",
-    });
-  };
-
-  if (!buildMethod && step === 1) {
-    return (
-      <div className="min-h-screen bg-transparent flex flex-col">
-        <Navbar />
-        <main className="flex-1 py-12 container mx-auto px-4 md:px-8 relative z-10">
-          <div className="max-w-4xl mx-auto text-center mb-12">
-            <h1 className="text-3xl font-bold mb-4">Choose Your Build Method</h1>
-            <p className="text-muted-foreground max-w-2xl mx-auto">
-              Select how you'd like to build your PC. You can either create a custom build from scratch or choose from our curated pre-built options.
-            </p>
-          </div>
-          <BuildMethodSelector onSelect={handleMethodSelect} />
-        </main>
-        <Footer />
-      </div>
-    );
-  }
+  const aiRecommendMutation = useMutation({
+    mutationFn: async () => {
+      const res = await fetch("/api/recommend", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          budget: Math.round(aiBudget / 100),
+          useCase: aiUseCase,
+          performance: aiBudget >= 250000 ? "high" : aiBudget >= 100000 ? "mid" : "entry",
+        }),
+      });
+      if (!res.ok) throw new Error("AI recommendation failed");
+      return res.json();
+    },
+    onSuccess: () => {
+      // Align studio preset to the requested budget tier for immediate visual update
+      if (aiBudget >= 240000) loadPresetBuild("gaming-beast");
+      else if (aiBudget >= 100000) loadPresetBuild("value-king");
+      else loadPresetBuild("budget-starter");
+      setAiDialogOpen(false);
+      toast({
+        title: "AI build applied",
+        description: `Loaded a balanced ${aiUseCase} build targeting ₹${aiBudget.toLocaleString("en-IN")}.`,
+      });
+    },
+    onError: () => {
+      if (aiBudget >= 240000) loadPresetBuild("gaming-beast");
+      else if (aiBudget >= 100000) loadPresetBuild("value-king");
+      else loadPresetBuild("budget-starter");
+      setAiDialogOpen(false);
+      toast({
+        title: "Preset applied",
+        description: "AI API unavailable — loaded the closest balanced preset instead.",
+      });
+    },
+  });
 
   return (
     <div className="min-h-screen bg-transparent flex flex-col">
       <Navbar />
-      
-      <main className="flex-1 py-12 container mx-auto px-4 md:px-8 relative z-10">
-        <div className="max-w-4xl mx-auto">
-          {}
-          <div className="mb-12">
-            <div className="flex items-center justify-between relative">
-              <div className="absolute left-0 top-1/2 w-full h-1 bg-secondary -z-10 rounded-full" />
-              {[1, 2, 3, 4].map((s) => {
-                let label = '';
-                if (s === 1) label = 'Use Case';
-                else if (s === 2) label = 'Budget';
-                else if (s === 3) label = 'Preferences';
-                else if (s === 4) label = 'Result';
-                
-                return (
-                  <div key={s} className="flex flex-col items-center">
-                    <div 
-                      className={`flex items-center justify-center w-10 h-10 rounded-full border-4 transition-colors duration-300 bg-background ${
-                        step >= s ? "border-primary text-primary" : "border-secondary text-muted-foreground"
-                      }`}
-                    >
-                      {step > s ? <Check className="h-5 w-5" /> : <span className="font-bold">{s}</span>}
-                    </div>
-                    <span className="text-xs mt-2 font-medium text-muted-foreground hidden sm:inline">{label}</span>
-                  </div>
-                );
-              })}
-            </div>
+
+      <main className="flex-1 container mx-auto max-w-screen-2xl px-4 md:px-6 py-6 space-y-6 relative z-10">
+        {/* Studio Header */}
+        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div>
+            <h1 className="text-2xl md:text-3xl font-heading font-bold tracking-tight">
+              Interactive 3D PC Builder
+            </h1>
+            <p className="text-sm text-muted-foreground">
+              Click any part in the case or drawer to swap in real time with live clearance &amp; benchmark analysis.
+            </p>
           </div>
 
-          {}
-          <AnimatePresence mode="wait">
-            {step === 1 && (
-              <motion.div 
-                key="step1"
-                variants={containerVariants}
-                initial="hidden"
-                animate="show"
-                exit="hidden"
-                className="grid grid-cols-1 md:grid-cols-3 gap-6"
-              >
-                {[
-                  { id: "gaming", title: "Gaming", desc: "Prioritize graphics power, fast refresh rates, and smooth gameplay.", icon: "🎮" },
-                  { id: "workstation", title: "Workstation", desc: "Focus on multi-core performance for rendering, coding, and heavy apps.", icon: "💼" },
-                  { id: "streaming", title: "Streaming", desc: "Balanced build capable of gaming and high-quality video encoding.", icon: "🎙️" },
-                ].map((item) => (
-                  <motion.div key={item.id} variants={itemVariants} className="h-full">
-                    <TiltCard>
-                      <Card 
-                        className={`cursor-pointer border border-border/50 hover:border-cyan-500/30 transition-all duration-300 h-full hover:shadow-xl neon-glow-cyan-hover ${
-                          formData.useCase === item.id ? "ring-2 ring-primary border-primary bg-primary/5" : "bg-card/50 backdrop-blur-sm"
-                        }`}
-                        onClick={() => setFormData({ ...formData, useCase: item.id })}
+          <div className="flex flex-wrap items-center gap-2">
+            <Dialog open={aiDialogOpen} onOpenChange={setAiDialogOpen}>
+              <DialogTrigger asChild>
+                <Button variant="outline" size="sm" className="gap-1.5">
+                  <Sparkles className="h-4 w-4 text-primary" /> AI Quick Build
+                </Button>
+              </DialogTrigger>
+              <DialogContent>
+                <DialogHeader>
+                  <DialogTitle>AI Quick Build Assistant</DialogTitle>
+                  <DialogDescription>
+                    Pick your target use case and INR budget to instantly populate the 3D builder.
+                  </DialogDescription>
+                </DialogHeader>
+                <div className="space-y-5 py-2">
+                  <div className="flex gap-2">
+                    {(["gaming", "workstation", "streaming"] as const).map((uc) => (
+                      <Button
+                        key={uc}
+                        size="sm"
+                        variant={aiUseCase === uc ? "default" : "outline"}
+                        className="capitalize flex-1"
+                        onClick={() => setAiUseCase(uc)}
                       >
-                        <CardHeader className="text-center">
-                          <div className="text-4xl mb-2">{item.icon}</div>
-                          <CardTitle>{item.title}</CardTitle>
-                          <CardDescription>{item.desc}</CardDescription>
-                        </CardHeader>
-                        <CardFooter className="justify-center">
-                          <Button variant={formData.useCase === item.id ? "default" : "outline"} className="w-full pointer-events-none">
-                            {formData.useCase === item.id ? "Selected" : "Choose"}
-                          </Button>
-                        </CardFooter>
-                      </Card>
-                    </TiltCard>
-                  </motion.div>
-                ))}
-                <div className="col-span-full flex justify-end mt-4">
-                  <Magnetic intensity={0.2}>
-                    <Button onClick={nextStep} size="lg" className="px-8">
-                      Next Step <ChevronRight className="ml-2 h-4 w-4" />
-                    </Button>
-                  </Magnetic>
-                </div>
-              </motion.div>
-            )}
-
-            {step === 2 && (
-              <motion.div 
-                key="step2"
-                initial={{ opacity: 0, x: 20 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -20 }}
-              >
-                <Card className="border-border/50 shadow-lg">
-                  <CardHeader>
-                    <CardTitle className="text-2xl">What is your budget?</CardTitle>
-                    <CardDescription>We'll find the best parts that fit within your price range.</CardDescription>
-                  </CardHeader>
-                  <CardContent className="py-10 px-8 md:px-16">
-                    <div className="mb-12 text-center">
-                      <span className="text-5xl font-bold text-primary">₹{formData.budget.toLocaleString()}</span>
+                        {uc}
+                      </Button>
+                    ))}
+                  </div>
+                  <div className="space-y-2">
+                    <div className="flex justify-between text-sm">
+                      <span className="text-muted-foreground">Target Budget</span>
+                      <span className="font-mono font-bold text-primary">
+                        ₹{aiBudget.toLocaleString("en-IN")}
+                      </span>
                     </div>
                     <Slider
-                      defaultValue={[formData.budget]}
+                      value={[aiBudget]}
+                      min={50000}
                       max={400000}
-                      min={40000}
-                      step={2000}
-                      onValueChange={(val) => setFormData({ ...formData, budget: val[0] })}
-                      className="mb-8"
+                      step={5000}
+                      onValueChange={(v) => setAiBudget(v[0])}
                     />
-                    <div className="flex justify-between text-sm text-muted-foreground">
-                      <span>₹40,000</span>
-                      <span>₹2,00,000</span>
-                      <span>₹4,00,000+</span>
-                    </div>
-                  </CardContent>
-                  <CardFooter className="flex justify-between">
-                    <Magnetic intensity={0.2}>
-                      <Button variant="ghost" onClick={prevStep}>Back</Button>
-                    </Magnetic>
-                    <Magnetic intensity={0.2}>
-                      <Button onClick={nextStep} size="lg" className="px-8">
-                        Next Step <ChevronRight className="ml-2 h-4 w-4" />
-                      </Button>
-                    </Magnetic>
-                  </CardFooter>
-                </Card>
-              </motion.div>
-            )}
-
-            {step === 3 && (
-              <motion.div 
-                key="step3"
-                initial={{ opacity: 0, x: 20 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: -20 }}
-              >
-                <Card className="border-border/50 shadow-lg">
-                  <CardHeader>
-                    <CardTitle className="text-2xl">Performance Level</CardTitle>
-                    <CardDescription>How much power do you need?</CardDescription>
-                  </CardHeader>
-                  <CardContent>
-                     <RadioGroup 
-                        defaultValue={formData.performance} 
-                        onValueChange={(val) => setFormData({ ...formData, performance: val })}
-                        className="space-y-4"
-                     >
-                       <motion.div variants={containerVariants} initial="hidden" animate="show" className="space-y-4">
-                         <motion.div variants={itemVariants}>
-                           <div className="flex items-center space-x-2 border p-4 rounded-lg hover:bg-accent/5 transition-all duration-300 neon-glow-cyan-hover">
-                             <RadioGroupItem value="entry" id="entry" />
-                             <Label htmlFor="entry" className="flex-1 cursor-pointer ml-2">
-                               <span className="block font-bold text-lg">Entry Level</span>
-                               <span className="block text-muted-foreground">Great for 1080p gaming and basic tasks.</span>
-                             </Label>
-                           </div>
-                         </motion.div>
-                         <motion.div variants={itemVariants}>
-                           <div className="flex items-center space-x-2 border p-4 rounded-lg hover:bg-accent/5 transition-all duration-300 border-primary/50 bg-primary/5 neon-glow-cyan-hover">
-                             <RadioGroupItem value="mid" id="mid" />
-                             <Label htmlFor="mid" className="flex-1 cursor-pointer ml-2">
-                               <span className="block font-bold text-lg">Mid-Range (Recommended)</span>
-                               <span className="block text-muted-foreground">Sweet spot for 1440p gaming and serious work.</span>
-                             </Label>
-                           </div>
-                         </motion.div>
-                         <motion.div variants={itemVariants}>
-                           <div className="flex items-center space-x-2 border p-4 rounded-lg hover:bg-accent/5 transition-all duration-300 neon-glow-cyan-hover">
-                             <RadioGroupItem value="high" id="high" />
-                             <Label htmlFor="high" className="flex-1 cursor-pointer ml-2">
-                               <span className="block font-bold text-lg">High-End / Enthusiast</span>
-                               <span className="block text-muted-foreground">4K gaming, heavy rendering, no compromises.</span>
-                             </Label>
-                           </div>
-                         </motion.div>
-                       </motion.div>
-                     </RadioGroup>
-                  </CardContent>
-                  <CardFooter className="flex justify-between">
-                    <Magnetic intensity={0.2}>
-                      <Button variant="ghost" onClick={prevStep} disabled={generateMutation.isPending}>Back</Button>
-                    </Magnetic>
-                    <Magnetic intensity={0.2}>
-                      <Button 
-                        onClick={handleGenerate} 
-                        disabled={generateMutation.isPending}
-                        size="lg" 
-                        className="px-8 bg-primary hover:bg-primary/90"
-                      >
-                        {generateMutation.isPending ? (
-                          <>
-                            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-                            Generating...
-                          </>
-                        ) : (
-                          <>
-                            Generate Build <Check className="ml-2 h-4 w-4" />
-                          </>
-                        )}
-                      </Button>
-                    </Magnetic>
-                  </CardFooter>
-                </Card>
-              </motion.div>
-            )}
-
-            {step === 4 && result && (
-              <motion.div 
-                key="step4"
-                initial={{ opacity: 0, scale: 0.95 }}
-                animate={{ opacity: 1, scale: 1 }}
-                className="space-y-8"
-              >
-                <div className="text-center">
-                  <Badge className="mb-2">Recommended Build</Badge>
-                  <h2 className="text-3xl md:text-4xl font-heading font-bold text-foreground mb-2">{result.name}</h2>
-                  <p className="text-muted-foreground">{result.description}</p>
-                  <div className="mt-4 text-2xl font-bold text-primary">₹{result.totalPrice.toLocaleString()}</div>
-                </div>
-
-                <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-                  <div className="lg:col-span-2 space-y-4">
-                    <div className="bg-card border border-border/50 rounded-xl overflow-hidden">
-                      <div className="p-4 bg-secondary/30 border-b border-border/50 font-medium flex justify-between">
-                        <span>Component List</span>
-                        <span>Price</span>
-                      </div>
-                      <motion.div variants={containerVariants} initial="hidden" animate="show" className="divide-y divide-border/40">
-                        {result.parts.map((part) => (
-                          <motion.div key={part.id} variants={itemVariants}>
-                            <div className="p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-4 hover:bg-secondary/10 transition-all duration-300">
-                              <div className="flex items-start gap-4">
-                                <div className="min-w-[4rem] px-2 h-12 rounded bg-secondary/30 flex items-center justify-center shrink-0">
-                                  <span className="text-xs font-bold text-muted-foreground uppercase">{part.type}</span>
-                                </div>
-                                <div>
-                                  <div className="font-bold">{part.name}</div>
-                                  <div className="text-sm text-muted-foreground">{part.description}</div>
-                                  <div className="flex gap-2 mt-1">
-                                    {Object.entries(part.specs).map(([k, v]) => (
-                                      <Badge key={k} variant="secondary" className="text-[10px] px-1.5 py-0 h-5">
-                                        {k}: {v}
-                                      </Badge>
-                                    ))}
-                                  </div>
-                                </div>
-                              </div>
-                              <div className="flex flex-col items-end gap-2">
-                                <span className="font-bold font-mono self-end sm:self-center">₹{part.price.toLocaleString()}</span>
-                                {part.pcppLink && (
-                                  <a href={part.pcppLink} target="_blank" rel="noreferrer" className="text-xs text-primary hover:underline flex items-center gap-1">
-                                    View on PC Part Picker <ChevronRight className="h-3 w-3" />
-                                  </a>
-                                )}
-                              </div>
-                            </div>
-                          </motion.div>
-                        ))}
-                      </motion.div>
-                    </div>
                   </div>
-
-                  <div className="space-y-6">
-                    <Card className="border-primary/20 bg-primary/5">
-                      <CardHeader>
-                        <CardTitle>Summary</CardTitle>
-                      </CardHeader>
-                      <CardContent className="space-y-4">
-                        <div className="flex justify-between text-sm">
-                          <span className="text-muted-foreground">Estimated Power</span>
-                          <span className="font-mono">~550W</span>
-                        </div>
-                        <div className="flex justify-between text-sm">
-                          <span className="text-muted-foreground">Compatibility</span>
-                          <span className="text-green-500 flex items-center gap-1"><Check className="h-3 w-3" /> Verified</span>
-                        </div>
-                        <div className="pt-4 border-t border-border/50 flex justify-between items-center">
-                           <span className="font-bold">Total</span>
-                           <span className="text-2xl font-bold text-primary">₹{result.totalPrice.toLocaleString()}</span>
-                        </div>
-                      </CardContent>
-                      <CardFooter className="flex-col gap-3">
-                        <Magnetic intensity={0.1} className="w-full">
-                          <Button className="w-full h-12 text-lg shadow-lg shadow-primary/20">
-                            <ShoppingCart className="mr-2 h-4 w-4" /> Buy All Parts
-                          </Button>
-                        </Magnetic>
-                        <div className="flex gap-2 w-full">
-                           <Magnetic intensity={0.1} className="w-full">
-                             <Button variant="outline" className="w-full">
-                               <Share2 className="mr-2 h-4 w-4" /> Share
-                             </Button>
-                           </Magnetic>
-                           <Magnetic intensity={0.1} className="w-full">
-                             <Button variant="outline" className="w-full" onClick={restart}>
-                               <RotateCcw className="mr-2 h-4 w-4" /> Restart
-                             </Button>
-                           </Magnetic>
-                        </div>
-                      </CardFooter>
-                    </Card>
-
-                    <Card>
-                      <CardHeader>
-                        <CardTitle className="text-lg">Build Notes & Reasoning</CardTitle>
-                      </CardHeader>
-                      <CardContent className="text-sm text-muted-foreground space-y-4">
-                        {result.reasoning ? (
-                          Object.entries(result.reasoning).map(([comp, reason]) => (
-                            <div key={comp} className="space-y-1">
-                              <span className="font-bold uppercase text-[10px] text-primary">{comp}:</span>
-                              <p className="text-xs leading-relaxed">{reason}</p>
-                            </div>
-                          ))
-                        ) : (
-                          <>
-                            <p>• This build is optimized for your selected budget of ₹{formData.budget.toLocaleString()}.</p>
-                            <p>• The GPU selected is capable of high-performance gaming.</p>
-                            <p>• Prices are estimates and may vary by retailer.</p>
-                          </>
-                        )}
-                      </CardContent>
-                    </Card>
-                  </div>
+                  <Button
+                    className="w-full"
+                    disabled={aiRecommendMutation.isPending}
+                    onClick={() => aiRecommendMutation.mutate()}
+                  >
+                    {aiRecommendMutation.isPending && (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    )}
+                    Apply Build to 3D Studio
+                  </Button>
                 </div>
-              </motion.div>
-            )}
-          </AnimatePresence>
+              </DialogContent>
+            </Dialog>
+
+            <Button asChild variant="outline" size="sm" className="gap-1.5">
+              <Link href="/builder/prebuilt">
+                <ListChecks className="h-4 w-4" /> Pre-builts
+              </Link>
+            </Button>
+
+            <Button variant="outline" size="sm" className="gap-1.5" onClick={handleShare}>
+              <Share2 className="h-4 w-4" /> Share
+            </Button>
+          </div>
         </div>
+
+        {/* Main Studio Grid: Viewport + Part Picker Drawer */}
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
+          {/* Viewport */}
+          <div className="lg:col-span-8 flex flex-col gap-4">
+            <div className="relative h-[440px] sm:h-[520px] lg:h-[560px] w-full overflow-hidden rounded-2xl border border-white/10 bg-[#05080d] shadow-2xl">
+              <ViewportHUD
+                renderMode={renderMode}
+                onToggleRenderMode={toggleRenderMode}
+                estimatedWatts={compat.estimatedWatts}
+                collisionCount={compat.issues.length}
+              />
+
+              {renderMode === "3d" ? (
+                <PCScene
+                  collisions={compat.collisions}
+                  estimatedWatts={compat.estimatedWatts}
+                  onWebGLError={() => {
+                    setRenderMode("lite");
+                    toast({
+                      title: "Switched to Lite Mode",
+                      description: "WebGL context was unavailable, falling back to the 2D schematic.",
+                    });
+                  }}
+                />
+              ) : (
+                <LiteBuilderView collisions={compat.collisions} />
+              )}
+            </div>
+
+            {/* Live Compatibility Status Banner */}
+            {compat.issues.length > 0 ? (
+              <div className="rounded-xl border border-red-500/40 bg-red-950/30 p-3.5 text-sm space-y-1.5">
+                <div className="flex items-center gap-2 font-semibold text-red-300">
+                  <AlertTriangle className="h-4 w-4" /> Compatibility &amp; Clearance Warnings
+                </div>
+                <ul className="list-disc list-inside text-xs text-red-200/90 space-y-0.5">
+                  {compat.issues.map((issue, idx) => (
+                    <li key={idx}>{issue}</li>
+                  ))}
+                </ul>
+              </div>
+            ) : (
+              <div className="rounded-xl border border-emerald-500/30 bg-emerald-950/20 px-4 py-2.5 text-xs text-emerald-300 flex items-center justify-between gap-2">
+                <span className="flex items-center gap-2 font-medium">
+                  <CheckCircle2 className="h-4 w-4" /> All 8 components are compatible with proper physical clearance.
+                </span>
+                <span className="font-mono text-emerald-200">
+                  Rec. PSU: {compat.recommendedPsuWatts}W+
+                </span>
+              </div>
+            )}
+          </div>
+
+          {/* Right Side Part Swap Drawer */}
+          <Card className="lg:col-span-4 flex flex-col border-white/10 bg-card/80 backdrop-blur-xl max-h-[680px]">
+            <CardHeader className="pb-3 border-b border-white/10">
+              <div className="flex items-center justify-between">
+                <CardTitle className="text-base font-heading">Swap Components</CardTitle>
+                <span className="font-mono text-lg font-bold text-primary">
+                  ₹{totalPrice.toLocaleString("en-IN")}
+                </span>
+              </div>
+
+              {/* 8-Slot Selector Pills */}
+              <div className="flex flex-wrap gap-1.5 pt-2">
+                {PART_SLOTS.map((slot) => {
+                  const isActive = activeDrawerSlot === slot;
+                  const hasIssue = compat.collisions.includes(slot);
+                  return (
+                    <button
+                      key={slot}
+                      onClick={() => {
+                        setActiveDrawerSlot(slot);
+                        setFocusedSlot(slot);
+                      }}
+                      className={`rounded-full px-2.5 py-1 text-[11px] font-medium border transition-colors ${
+                        hasIssue
+                          ? "border-red-500/60 bg-red-950/50 text-red-200"
+                          : isActive
+                            ? "border-primary bg-primary text-black"
+                            : "border-white/10 bg-white/5 text-muted-foreground hover:text-white"
+                      }`}
+                    >
+                      {slot === "cooling"
+                        ? "Cooler"
+                        : slot === "motherboard"
+                          ? "Mobo"
+                          : slot === "storage"
+                            ? "SSD"
+                            : slot === "psu"
+                              ? "PSU"
+                              : slot === "ram"
+                                ? "RAM"
+                                : slot === "gpu"
+                                  ? "GPU"
+                                  : slot === "cpu"
+                                    ? "CPU"
+                                    : "Case"}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="relative pt-2">
+                <Search className="absolute left-3 top-[19px] h-3.5 w-3.5 text-muted-foreground" />
+                <Input
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder={`Search ${SLOT_LABELS[activeDrawerSlot]}...`}
+                  className="pl-8 h-8 text-xs bg-black/40 border-white/10"
+                />
+              </div>
+            </CardHeader>
+
+            <CardContent className="flex-1 overflow-y-auto p-3 space-y-2">
+              {drawerParts.map((part) => {
+                const selected = selectedParts[activeDrawerSlot].id === part.id;
+                return (
+                  <button
+                    key={part.id}
+                    onClick={() => setPart(activeDrawerSlot, part)}
+                    className={`w-full text-left rounded-xl border p-3 transition-all ${
+                      selected
+                        ? "border-primary bg-primary/10"
+                        : "border-white/10 bg-black/30 hover:border-white/25 hover:bg-white/5"
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-semibold text-white flex items-center gap-1.5">
+                          {part.name}
+                          {selected && <Check className="h-3.5 w-3.5 text-primary shrink-0" />}
+                        </div>
+                        <p className="text-[11px] text-muted-foreground line-clamp-1 mt-0.5">
+                          {part.description}
+                        </p>
+                      </div>
+                      <span className="font-mono text-xs font-bold text-primary shrink-0">
+                        ₹{part.price.toLocaleString("en-IN")}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1 mt-2">
+                      {Object.entries(part.specs)
+                        .slice(0, 4)
+                        .map(([k, v]) => (
+                          <Badge
+                            key={k}
+                            variant="secondary"
+                            className="text-[10px] px-1.5 py-0 h-4 bg-white/5"
+                          >
+                            {k}: {String(v)}
+                          </Badge>
+                        ))}
+                    </div>
+                  </button>
+                );
+              })}
+              {drawerParts.length === 0 && (
+                <div className="py-8 text-center text-xs text-muted-foreground">
+                  No matching parts found.
+                </div>
+              )}
+            </CardContent>
+
+            <div className="p-3 border-t border-white/10 space-y-2 bg-black/20">
+              <Button
+                className="w-full h-10 gap-2 font-semibold"
+                disabled={addToCartMutation.isPending}
+                onClick={() => addToCartMutation.mutate()}
+              >
+                {addToCartMutation.isPending ? (
+                  <Loader2 className="h-4 w-4 animate-spin" />
+                ) : (
+                  <ShoppingCart className="h-4 w-4" />
+                )}
+                Request Build (₹{totalPrice.toLocaleString("en-IN")})
+              </Button>
+            </div>
+          </Card>
+        </div>
+
+        {/* Multi-Source Live Benchmark Panel */}
+        <BenchmarkPanel />
       </main>
+
       <Footer />
     </div>
+  );
+}
+
+export default function Builder() {
+  return (
+    <Suspense
+      fallback={
+        <div className="min-h-screen flex items-center justify-center text-sm text-muted-foreground gap-2">
+          <Loader2 className="h-4 w-4 animate-spin text-primary" /> Loading PC Builder...
+        </div>
+      }
+    >
+      <BuilderStudioInner />
+    </Suspense>
   );
 }
